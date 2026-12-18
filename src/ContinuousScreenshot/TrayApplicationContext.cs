@@ -4,46 +4,63 @@ using Microsoft.Win32;
 
 namespace ContinuousScreenshot;
 
-/// <summary>タスクトレイに常駐し、PrtSc を受けて撮影から保存までを進める。</summary>
+/// <summary>
+/// タスクトレイに常駐し、PrtSc を受けて撮影から保存までを進める。
+/// タスクバーにピン留めしたアイコンをクリックすると（= 2 つ目の起動）、メニューを表示する。
+/// </summary>
 internal sealed class TrayApplicationContext : ApplicationContext
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "ContinuousScreenshot";
+    private const string AppName = "Continuous Screenshot";
 
     private readonly AppSettings _settings;
     private readonly NotifyIcon _trayIcon;
-    private readonly Icon _icon;
-    private readonly KeyboardHook? _hook;
+    private readonly Icon _activeIcon;
+    private readonly Icon _stoppedIcon;
+    private readonly ContextMenuStrip _menu;
+    private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _startStopItem;
     private readonly ToolStripMenuItem _sequentialItem;
     private readonly ToolStripMenuItem _startupItem;
+    private readonly NativeWindow _menuOwner = new();
+    private readonly EventWaitHandle _showMenuEvent;
+    private readonly RegisteredWaitHandle _showMenuWait;
 
+    private KeyboardHook? _hook;
     private bool _busy;
     private string? _lastSavedPath;
 
-    public TrayApplicationContext()
+    public TrayApplicationContext(bool autoStart)
     {
         _settings = AppSettings.Load();
-        _icon = CreateTrayIcon();
+        _activeIcon = CreateTrayIcon(Color.FromArgb(0, 120, 215));
+        _stoppedIcon = CreateTrayIcon(Color.FromArgb(140, 140, 140));
 
+        _statusItem = new ToolStripMenuItem { Enabled = false };
+        _startStopItem = new ToolStripMenuItem("", null, (_, _) => ToggleMonitoring());
         _sequentialItem = new ToolStripMenuItem("連番モード（ダイアログなしで自動保存）", null, (_, _) => ToggleSequentialMode());
         _startupItem = new ToolStripMenuItem("Windows の起動時に開始", null, (_, _) => ToggleStartup());
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add(new ToolStripMenuItem("撮影する", null, (_, _) => CaptureFromMenu()) { Font = new Font(menu.Font, FontStyle.Bold) });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_sequentialItem);
-        menu.Items.Add("連番モードの設定...", null, (_, _) => ShowSequenceSettings());
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("保存フォルダを開く", null, (_, _) => OpenCurrentFolder());
-        menu.Items.Add(_startupItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("終了", null, (_, _) => ExitThread());
-        menu.Opening += (_, _) => RefreshMenu();
+        _menu = new ContextMenuStrip();
+        _menu.Items.Add(_statusItem);
+        _menu.Items.Add(_startStopItem);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(new ToolStripMenuItem("今すぐ撮影する", null, (_, _) => CaptureFromMenu()) { Font = new Font(_menu.Font, FontStyle.Bold) });
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(_sequentialItem);
+        _menu.Items.Add("連番モードの設定...", null, (_, _) => ShowSequenceSettings());
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add("保存フォルダを開く", null, (_, _) => OpenCurrentFolder());
+        _menu.Items.Add(_startupItem);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add("終了", null, (_, _) => ExitThread());
+        _menu.Opening += (_, _) => RefreshMenu();
 
         _trayIcon = new NotifyIcon
         {
-            Icon = _icon,
-            ContextMenuStrip = menu,
+            Icon = _activeIcon,
+            ContextMenuStrip = _menu,
             Visible = true,
         };
         _trayIcon.MouseDoubleClick += (_, e) =>
@@ -52,6 +69,57 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         _trayIcon.BalloonTipClicked += (_, _) => RevealLastSaved();
 
+        // メニューを前面に出すための見えないウィンドウ（NotifyIcon と同じ方法）
+        _menuOwner.CreateHandle(new CreateParams());
+
+        // タスクバーのピンが押されたら（2 つ目の起動から合図が来たら）メニューを出す
+        _showMenuEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowMenuEventName);
+        var ui = SynchronizationContext.Current!;
+        _showMenuWait = ThreadPool.RegisterWaitForSingleObject(_showMenuEvent,
+            (_, _) => ui.Post(_ => ShowMenuAtCursor(), null), null, Timeout.Infinite, false);
+
+        StartMonitoring(showError: true);
+        RefreshMenu();
+
+        if (!autoStart)
+        {
+            _trayIcon.ShowBalloonTip(4000, $"{AppName} を起動しました",
+                "PrtSc キーで撮影できます。タスクバーのアイコンをもう一度クリックするとメニューが開きます。", ToolTipIcon.Info);
+        }
+    }
+
+    // ---------------- メニュー ----------------
+
+    private void RefreshMenu()
+    {
+        bool running = _hook != null;
+        _statusItem.Text = running ? "● 動作中（PrtSc で撮影できます）" : "○ 停止中（PrtSc は通常の動作）";
+        _startStopItem.Text = running ? "停止する" : "開始する";
+        _sequentialItem.Checked = _settings.SequentialMode;
+        _startupItem.Checked = IsStartupEnabled();
+
+        _trayIcon.Icon = running ? _activeIcon : _stoppedIcon;
+        var mode = _settings.SequentialMode ? "連番モード" : "通常モード";
+        _trayIcon.Text = running ? $"{AppName}（動作中・{mode}）" : $"{AppName}（停止中）";
+    }
+
+    /// <summary>マウスカーソルの位置（タスクバーのピンの上）にメニューを出す。</summary>
+    private void ShowMenuAtCursor()
+    {
+        if (_busy) return; // 撮影中・ダイアログ表示中は出さない
+
+        RefreshMenu();
+        // 前面に出しておかないと、メニューの外をクリックしても閉じなくなる
+        NativeMethods.ForceForeground(_menuOwner.Handle);
+        _menu.Show(Cursor.Position, ToolStripDropDownDirection.AboveRight);
+        NativeMethods.PostMessage(_menuOwner.Handle, NativeMethods.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // ---------------- 開始 / 停止 ----------------
+
+    private void StartMonitoring(bool showError)
+    {
+        if (_hook != null) return;
         try
         {
             _hook = new KeyboardHook();
@@ -59,28 +127,38 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"PrtSc キーの監視を開始できませんでした。\nトレイアイコンのメニューから撮影できます。\n\n{ex.Message}",
-                "Continuous Screenshot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-
-        RefreshMenu();
-
-        if (!_settings.WelcomeShown)
-        {
-            _settings.WelcomeShown = true;
-            _settings.Save();
-            _trayIcon.ShowBalloonTip(5000, "Continuous Screenshot を起動しました",
-                "PrtSc キーで撮影できます。設定はトレイアイコンの右クリックメニューから変更できます。", ToolTipIcon.Info);
+            _hook = null;
+            if (showError)
+            {
+                MessageBox.Show($"PrtSc キーの監視を開始できませんでした。\nメニューの「今すぐ撮影する」からは撮影できます。\n\n{ex.Message}",
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
     }
 
-    private void RefreshMenu()
+    private void StopMonitoring()
     {
-        _sequentialItem.Checked = _settings.SequentialMode;
-        _startupItem.Checked = IsStartupEnabled();
-        var mode = _settings.SequentialMode ? "連番モード" : "通常モード";
-        _trayIcon.Text = $"Continuous Screenshot（{mode}）";
+        _hook?.Dispose();
+        _hook = null;
     }
+
+    private void ToggleMonitoring()
+    {
+        if (_hook != null)
+        {
+            StopMonitoring();
+            _trayIcon.ShowBalloonTip(2000, "停止しました", "PrtSc キーは Windows 標準の動作に戻ります。", ToolTipIcon.Info);
+        }
+        else
+        {
+            StartMonitoring(showError: true);
+            if (_hook != null)
+                _trayIcon.ShowBalloonTip(2000, "開始しました", "PrtSc キーで撮影できます。", ToolTipIcon.Info);
+        }
+        RefreshMenu();
+    }
+
+    // ---------------- 撮影 ----------------
 
     private void CaptureFromMenu()
     {
@@ -126,7 +204,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"撮影に失敗しました。\n{ex.Message}", "Continuous Screenshot", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show($"撮影に失敗しました。\n{ex.Message}", AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
@@ -150,6 +228,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _trayIcon.ShowBalloonTip(5000, "保存できませんでした", ex.Message, ToolTipIcon.Error);
         }
     }
+
+    // ---------------- 連番モード ----------------
 
     private void ToggleSequentialMode()
     {
@@ -181,6 +261,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _busy = false;
         }
     }
+
+    // ---------------- その他 ----------------
 
     private void OpenCurrentFolder()
     {
@@ -216,19 +298,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
             }
             else
             {
-                key.SetValue(RunValueName, $"\"{Environment.ProcessPath}\"");
+                key.SetValue(RunValueName, $"\"{Environment.ProcessPath}\" {Program.AutoStartArgument}");
             }
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"自動起動の設定を変更できませんでした。\n{ex.Message}", "Continuous Screenshot",
+            MessageBox.Show($"自動起動の設定を変更できませんでした。\n{ex.Message}", AppName,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         RefreshMenu();
     }
 
-    /// <summary>画像ファイルを同梱しなくて済むよう、トレイアイコン（カメラ）をコードで描く。</summary>
-    private static Icon CreateTrayIcon()
+    /// <summary>トレイアイコン（カメラ）をコードで描く。停止中は灰色にする。絵柄は app.ico と同じ。</summary>
+    private static Icon CreateTrayIcon(Color color)
     {
         const int size = 32;
         using var bmp = new Bitmap(size, size);
@@ -236,7 +318,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-            using var body = new SolidBrush(Color.FromArgb(0, 120, 215));
+            using var body = new SolidBrush(color);
             using var path = RoundedRect(new Rectangle(2, 8, 28, 20), 5);
             g.FillPath(body, path);
             g.FillRectangle(body, 10, 4, 12, 6);
@@ -262,10 +344,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
-        _hook?.Dispose();
+        _showMenuWait.Unregister(null);
+        _showMenuEvent.Dispose();
+        StopMonitoring();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
-        _icon.Dispose();
+        _menu.Dispose();
+        _menuOwner.DestroyHandle();
+        _activeIcon.Dispose();
+        _stoppedIcon.Dispose();
         base.ExitThreadCore();
     }
 }

@@ -49,8 +49,10 @@ internal sealed class AppSettings
 
     // ---- その他 ----
 
-    /// <summary>初回起動の案内を表示済みか。</summary>
-    public bool WelcomeShown { get; set; }
+    /// <summary>保存ダイアログの大きさ（96 DPI 換算）。</summary>
+    public int SaveDialogWidth { get; set; } = 760;
+
+    public int SaveDialogHeight { get; set; } = 600;
 
     public static string DefaultFolder() =>
         Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);

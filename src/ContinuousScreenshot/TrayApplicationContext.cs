@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using Microsoft.Win32;
 
 namespace ContinuousScreenshot;
@@ -34,8 +34,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     public TrayApplicationContext(bool autoStart)
     {
         _settings = AppSettings.Load();
-        _activeIcon = CreateTrayIcon(Color.FromArgb(0, 120, 215));
-        _stoppedIcon = CreateTrayIcon(Color.FromArgb(140, 140, 140));
+        _activeIcon = LoadAppIcon();
+        _stoppedIcon = CreateGrayIcon(_activeIcon);
 
         _statusItem = new ToolStripMenuItem { Enabled = false };
         _startStopItem = new ToolStripMenuItem("", null, (_, _) => ToggleMonitoring());
@@ -309,37 +309,35 @@ internal sealed class TrayApplicationContext : ApplicationContext
         RefreshMenu();
     }
 
-    /// <summary>トレイアイコン（カメラ）をコードで描く。停止中は灰色にする。絵柄は app.ico と同じ。</summary>
-    private static Icon CreateTrayIcon(Color color)
+    /// <summary>埋め込んだ app.ico から、トレイに合う大きさのアイコンを読み込む。</summary>
+    private static Icon LoadAppIcon()
     {
-        const int size = 32;
-        using var bmp = new Bitmap(size, size);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var body = new SolidBrush(color);
-            using var path = RoundedRect(new Rectangle(2, 8, 28, 20), 5);
-            g.FillPath(body, path);
-            g.FillRectangle(body, 10, 4, 12, 6);
-            g.FillEllipse(Brushes.White, 9, 11, 14, 14);
-            g.FillEllipse(body, 12, 14, 8, 8);
-            g.FillEllipse(Brushes.White, 24, 11, 3, 3);
-        }
-        var handle = bmp.GetHicon();
-        return Icon.FromHandle(handle); // アプリ終了まで使うのでハンドルはそのままにする
+        using var stream = typeof(TrayApplicationContext).Assembly.GetManifestResourceStream("app.ico")
+                           ?? throw new InvalidOperationException("アイコンが見つかりません。");
+        return new Icon(stream, SystemInformation.SmallIconSize);
     }
 
-    private static GraphicsPath RoundedRect(Rectangle r, int radius)
+    /// <summary>停止中用に、アイコンを灰色にしたものを作る。</summary>
+    private static Icon CreateGrayIcon(Icon source)
     {
-        var d = radius * 2;
-        var path = new GraphicsPath();
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
+        using var color = source.ToBitmap();
+        using var gray = new Bitmap(color.Width, color.Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(gray))
+        using (var attributes = new ImageAttributes())
+        {
+            // 明るさだけを残してモノクロにし、少し薄くする
+            attributes.SetColorMatrix(new ColorMatrix(new[]
+            {
+                new[] { 0.30f, 0.30f, 0.30f, 0f, 0f },
+                new[] { 0.59f, 0.59f, 0.59f, 0f, 0f },
+                new[] { 0.11f, 0.11f, 0.11f, 0f, 0f },
+                new[] { 0f, 0f, 0f, 0.75f, 0f },
+                new[] { 0.10f, 0.10f, 0.10f, 0f, 1f },
+            }));
+            g.DrawImage(color, new Rectangle(0, 0, gray.Width, gray.Height), 0, 0, color.Width, color.Height,
+                GraphicsUnit.Pixel, attributes);
+        }
+        return Icon.FromHandle(gray.GetHicon()); // アプリ終了まで使うのでハンドルはそのままにする
     }
 
     protected override void ExitThreadCore()
